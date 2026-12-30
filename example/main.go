@@ -59,6 +59,9 @@ func main() {
 	// Update the person
 	fmt.Println("Updating person and buying and driving a car...")
 	person, err = repository.GetByID(person.ID())
+	if err != nil {
+		panic(err)
+	}
 	person.SetPhoto([]byte("New photo data"))
 	car = domain.NewCar("Toyota", 2000)
 	person.BuyCar(car)
@@ -66,7 +69,10 @@ func main() {
 	if err != nil {
 		panic(fmt.Errorf("failed to drive car: %w", err))
 	}
-	repository.Update(person)
+	err = repository.Update(person)
+	if err != nil {
+		panic(err)
+	}
 
 	// Delete the person
 	err = repository.Delete(person.ID())

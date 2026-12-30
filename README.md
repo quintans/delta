@@ -25,14 +25,8 @@ photoLoader := func() ([]byte, error) {
 photo := delta.NewLazy(photoLoader)
 
 // Lazy slice with change tracking
-// The function receives an ID parameter: if zero value, load all items; otherwise load specific item
-carsLoader := func(id uuid.UUID) ([]*Car, error) {
-    if id == uuid.Nil {
-        return loadAllCarsFromDatabase()
-    }
-    return loadCarFromDatabase(id)
-}
-cars := delta.NewLazySlice(carsLoader)
+// The slice is bound to its parent: both loaders receive the parent ID
+cars := delta.NewLazySlice(personID, loadCarsFromDatabase, loadCarFromDatabase)
 
 // Access data (loads on first access)
 photoData, err := photo.Get()
@@ -88,20 +82,16 @@ type Car struct {
 
 func (c *Car) ID() uuid.UUID { return c.id }
 
-// Create lazy slice with loader function
-// The loader receives an ID: if zero value (uuid.Nil), load all; otherwise load specific item
-cars := delta.NewLazySlice(func(id uuid.UUID) ([]*Car, error) {
-    if id == uuid.Nil {
-        return repository.LoadAllCars()
-    }
-    car, err := repository.LoadCar(id)
-    if err != nil {
-        return nil, err
-    }
-    return []*Car{car}, nil
-})
+// Create lazy slice bound to the ID of the parent that owns the items
+//
+// LoadCars(ownerID uuid.UUID) ([]*Car, error)
+//   loads all the items of the parent
+// LoadCar(ownerID, carID uuid.UUID) (*Car, error)
+//   loads one item of the parent. Must return delta.ErrNotFound
+//   if it doesn't exist or belongs to another parent
+cars := delta.NewLazySlice(personID, repository.LoadCars, repository.LoadCar)
 
-// Access all items (loads on first access)
+// Access all items of the parent (loads on first access)
 allCars, err := cars.GetAll()
 
 // Access specific item (lazy loads if not already loaded)
@@ -208,12 +198,8 @@ func (r *Repository) GetByID(id uuid.UUID) (*Person, error) {
         return record.photo, nil
     })
     
-    carsLazy := delta.NewLazySlice(func(carID uuid.UUID) ([]*Car, error) {
-        if carID == uuid.Nil {
-            return r.loadAllCarsForOwner(id)
-        }
-        return r.loadCar(carID)
-    })
+    // Both loaders receive the person ID
+    carsLazy := delta.NewLazySlice(id, r.loadCars, r.loadCar)
     
     return HydratePerson(id, record.version, record.name, record.age, photoLazy, carsLazy), nil
 }
@@ -461,10 +447,10 @@ process(car)
 | Status | Description |
 |--------|-------------|
 | `Unchanged` | Item exists and hasn't been modified |
-| `Added` | New item added to the collection |
-| `Modified` | Existing item has been updated |
-| `Removed` | Item marked for deletion |
-| `Absent` | Item was requested but not found |
+| `Added` | Item added to the collection. If the items were not loaded, it may already exist in storage, so use an upsert |
+| `Modified` | Item known to exist in storage has been updated |
+| `Removed` | Item marked for deletion. If it was not loaded, it may not exist in storage, so deleting a missing item must not fail |
+| `Absent` | Item was requested but not found. Internal, never reported by `Changes()` |
 
 ## Installation
 
