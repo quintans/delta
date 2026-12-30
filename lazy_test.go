@@ -2,6 +2,7 @@ package delta_test
 
 import (
 	"errors"
+	"fmt"
 	"slices"
 	"testing"
 
@@ -9,6 +10,8 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 )
+
+const parentID = "parent"
 
 // Test entity implementing Identifiable
 type testEntity struct {
@@ -124,9 +127,19 @@ func TestDeltaSlice_Get_Eager(t *testing.T) {
 	}
 
 	eager := delta.NewSlice(entities)
-	result := eager.Get("1")
+	result, ok := eager.Get("1")
+	require.True(t, ok)
 	assert.Equal(t, "1", result.id)
 	assert.Equal(t, "entity1", result.name)
+
+	result, ok = eager.Get("9")
+	assert.False(t, ok)
+	assert.Nil(t, result)
+
+	eager.Remove("1")
+	result, ok = eager.Get("1")
+	assert.False(t, ok)
+	assert.Nil(t, result)
 }
 
 func TestDeltaSlice_GetAll_LazySuccess(t *testing.T) {
@@ -135,11 +148,13 @@ func TestDeltaSlice_GetAll_LazySuccess(t *testing.T) {
 		{id: "2", name: "entity2"},
 	}
 	callCount := 0
+	var calledParentID string
 
-	lazySlice := delta.NewLazySlice(func(id string) ([]*testEntity, error) {
+	lazySlice := delta.NewLazySlice(parentID, func(pID string) ([]*testEntity, error) {
 		callCount++
+		calledParentID = pID
 		return entities, nil
-	})
+	}, unexpectedLoadOne)
 
 	// First call should load
 	seq, err := lazySlice.GetAll()
@@ -149,6 +164,7 @@ func TestDeltaSlice_GetAll_LazySuccess(t *testing.T) {
 	assert.Equal(t, "1", result[0].ID())
 	assert.Equal(t, "2", result[1].ID())
 	assert.Equal(t, 1, callCount)
+	assert.Equal(t, parentID, calledParentID)
 
 	// Second call should return cached
 	seq2, err2 := lazySlice.GetAll()
@@ -161,17 +177,14 @@ func TestDeltaSlice_GetAll_LazySuccess(t *testing.T) {
 }
 
 func TestDeltaSlice_Get_LazySuccess(t *testing.T) {
-	entities := []*testEntity{
-		{id: "1", name: "entity1"},
-		{id: "2", name: "entity2"},
-	}
 	callCount := 0
-	var callId string
+	var callId, calledParentID string
 
-	lazySlice := delta.NewLazySlice(func(id string) ([]*testEntity, error) {
+	lazySlice := delta.NewLazySlice(parentID, unexpectedLoadAll, func(pID, id string) (*testEntity, error) {
 		callCount++
+		calledParentID = pID
 		callId = id
-		return entities, nil
+		return &testEntity{id: "1", name: "entity1"}, nil
 	})
 
 	// First call should load
@@ -180,6 +193,7 @@ func TestDeltaSlice_Get_LazySuccess(t *testing.T) {
 	assert.Equal(t, "entity1", result.name)
 	assert.Equal(t, 1, callCount)
 	assert.Equal(t, "1", callId)
+	assert.Equal(t, parentID, calledParentID)
 
 	callId = ""
 	// Second call should return cached
@@ -194,10 +208,10 @@ func TestDeltaSlice_GetAll_LazyError(t *testing.T) {
 	expectedError := errors.New("loading failed")
 	callCount := 0
 
-	lazySlice := delta.NewLazySlice(func(string) ([]*testEntity, error) {
+	lazySlice := delta.NewLazySlice(parentID, func(string) ([]*testEntity, error) {
 		callCount++
 		return nil, expectedError
-	})
+	}, unexpectedLoadOne)
 
 	seq, err := lazySlice.GetAll()
 	require.ErrorIs(t, err, expectedError)
@@ -209,7 +223,7 @@ func TestDeltaSlice_Get_LazyError(t *testing.T) {
 	expectedError := errors.New("loading failed")
 	callCount := 0
 
-	lazySlice := delta.NewLazySlice(func(string) ([]*testEntity, error) {
+	lazySlice := delta.NewLazySlice(parentID, unexpectedLoadAll, func(string, string) (*testEntity, error) {
 		callCount++
 		return nil, expectedError
 	})
@@ -225,7 +239,7 @@ func TestDeltaSlice_GetAll_WithPendingAdds(t *testing.T) {
 		{id: "1", name: "entity1"},
 	}
 
-	lazySlice := delta.NewLazySlice(fetcher(baseEntities))
+	lazySlice := newLazySlice(baseEntities)
 
 	// Add entity before loading
 	newEntity := &testEntity{id: "2", name: "entity2"}
@@ -257,7 +271,7 @@ func TestDeltaSlice_Get_WithPendingAdds(t *testing.T) {
 		{id: "1", name: "entity1"},
 	}
 
-	lazySlice := delta.NewLazySlice(fetcher(baseEntities))
+	lazySlice := newLazySlice(baseEntities)
 
 	// Add entity before loading
 	newEntity := &testEntity{id: "2", name: "entity2"}
@@ -279,7 +293,7 @@ func TestDeltaSlice_GetAll_WithPendingRemoves(t *testing.T) {
 		{id: "2", name: "entity2"},
 	}
 
-	lazySlice := delta.NewLazySlice(fetcher(baseEntities))
+	lazySlice := newLazySlice(baseEntities)
 
 	// Remove entity before loading
 	lazySlice.Remove("1")
@@ -304,7 +318,7 @@ func TestDeltaSlice_Get_WithPendingRemoves(t *testing.T) {
 		{id: "2", name: "entity2"},
 	}
 
-	lazySlice := delta.NewLazySlice(fetcher(baseEntities))
+	lazySlice := newLazySlice(baseEntities)
 
 	// Remove entity before loading
 	lazySlice.Remove("1")
@@ -324,7 +338,7 @@ func TestDeltaSlice_GetAll_WithPendingAddsAndRemoves(t *testing.T) {
 		{id: "2", name: "entity2"},
 	}
 
-	lazySlice := delta.NewLazySlice(fetcher(baseEntities))
+	lazySlice := newLazySlice(baseEntities)
 
 	// Remove one, add one
 	lazySlice.Remove("1")
@@ -362,7 +376,7 @@ func TestDeltaSlice_Get_WithPendingAddsAndRemoves(t *testing.T) {
 		{id: "2", name: "entity2"},
 	}
 
-	lazySlice := delta.NewLazySlice(fetcher(baseEntities))
+	lazySlice := newLazySlice(baseEntities)
 
 	// Remove one, add one
 	lazySlice.Remove("1")
@@ -386,7 +400,7 @@ func TestDeltaSlice_GetAll_WithSamePendingAddsAndRemoves(t *testing.T) {
 		{id: "1", name: "entity1"},
 	}
 
-	lazySlice := delta.NewLazySlice(fetcher(baseEntities))
+	lazySlice := newLazySlice(baseEntities)
 
 	// Add and remove the same entity before loading
 	lazySlice.Set(&testEntity{id: "2", name: "entity2"})
@@ -409,7 +423,7 @@ func TestDeltaSlice_Get_WithSamePendingAddsAndRemoves(t *testing.T) {
 		{id: "1", name: "entity1"},
 	}
 
-	lazySlice := delta.NewLazySlice(fetcher(baseEntities))
+	lazySlice := newLazySlice(baseEntities)
 
 	// Add and remove the same entity before loading
 	lazySlice.Set(&testEntity{id: "2", name: "entity2"})
@@ -430,7 +444,7 @@ func TestDeltaSlice_GetAll_WithSamePendingRemovesAndAdds(t *testing.T) {
 		{id: "2", name: "entity2"},
 	}
 
-	lazySlice := delta.NewLazySlice(fetcher(baseEntities))
+	lazySlice := newLazySlice(baseEntities)
 
 	// Remove and add the same entity before loading
 	lazySlice.Remove("2")
@@ -466,7 +480,7 @@ func TestDeltaSlice_Get_WithSamePendingRemovesAndAdds(t *testing.T) {
 		{id: "2", name: "entity2"},
 	}
 
-	lazySlice := delta.NewLazySlice(fetcher(baseEntities))
+	lazySlice := newLazySlice(baseEntities)
 
 	// Remove and add the same entity before loading
 	lazySlice.Remove("2")
@@ -483,7 +497,7 @@ func TestDeltaSlice_Set(t *testing.T) {
 		{id: "2", name: "entity2"},
 	}
 
-	lazySlice := delta.NewLazySlice(fetcher(baseEntities))
+	lazySlice := newLazySlice(baseEntities)
 
 	lazySlice.Set(&testEntity{id: "2", name: "entity2_new"})
 
@@ -521,7 +535,7 @@ func TestDeltaSlice_SetAll(t *testing.T) {
 		{id: "2", name: "entity2"},
 	}
 
-	lazySlice := delta.NewLazySlice(fetcher(baseEntities))
+	lazySlice := newLazySlice(baseEntities)
 
 	lazySlice.SetAll(baseEntities)
 	assert.True(t, lazySlice.IsReset())
@@ -540,16 +554,155 @@ func TestDeltaSlice_SetAll(t *testing.T) {
 	assert.Equal(t, delta.Added, changes[1].Status)
 }
 
-func fetcher(ents []*testEntity) func(id string) ([]*testEntity, error) {
-	return func(id string) ([]*testEntity, error) {
-		if id == "" {
+func newLazySlice(ents []*testEntity) *delta.LazySlice[*testEntity, string] {
+	return delta.NewLazySlice(
+		parentID,
+		func(string) ([]*testEntity, error) {
 			return ents, nil
-		}
-		for _, e := range ents {
-			if e.id == id {
-				return []*testEntity{e}, nil
+		},
+		func(_, id string) (*testEntity, error) {
+			for _, e := range ents {
+				if e.id == id {
+					return e, nil
+				}
 			}
-		}
-		return nil, delta.ErrNotFound
+			return nil, delta.ErrNotFound
+		},
+	)
+}
+
+// unexpectedLoadAll is a loader for tests where loading all the items is a failure.
+func unexpectedLoadAll(string) ([]*testEntity, error) {
+	return nil, errors.New("unexpected call to load all")
+}
+
+// unexpectedLoadOne is a loader for tests where loading a single item is a failure.
+func unexpectedLoadOne(string, string) (*testEntity, error) {
+	return nil, errors.New("unexpected call to load one")
+}
+
+func TestDeltaSlice_Get_NotFoundIsCached(t *testing.T) {
+	callCount := 0
+	lazySlice := delta.NewLazySlice(parentID, unexpectedLoadAll, func(_, id string) (*testEntity, error) {
+		callCount++
+		return nil, fmt.Errorf("entity %s: %w", id, delta.ErrNotFound)
+	})
+
+	for range 2 {
+		result, err := lazySlice.Get("1")
+		require.ErrorIs(t, err, delta.ErrNotFound)
+		assert.Nil(t, result)
+	}
+	assert.Equal(t, 1, callCount)
+}
+
+func TestDeltaSlice_Get_ZeroIDLoadsOne(t *testing.T) {
+	lazySlice := delta.NewLazySlice(parentID, unexpectedLoadAll, func(_, id string) (*testEntity, error) {
+		return &testEntity{id: id, name: "zero"}, nil
+	})
+
+	result, err := lazySlice.Get("")
+	require.NoError(t, err)
+	assert.Equal(t, "zero", result.name)
+}
+
+func TestDeltaSlice_PendingChanges(t *testing.T) {
+	type slice = *delta.LazySlice[*testEntity, string]
+	type change struct {
+		id     string
+		status delta.Status
+	}
+
+	// entities "1" and "2" are in the store, "9" is not
+	set := func(id string) func(slice) {
+		return func(s slice) { s.Set(&testEntity{id: id, name: "new"}) }
+	}
+	remove := func(id string) func(slice) {
+		return func(s slice) { s.Remove(id) }
+	}
+	get := func(id string) func(slice) {
+		return func(s slice) { _, _ = s.Get(id) }
+	}
+	getAll := func(s slice) { _, _ = s.GetAll() }
+	clearAll := func(s slice) { s.Clear() }
+
+	tests := []struct {
+		name          string
+		steps         []func(slice)
+		before, after []change // changes before and after loading all the items
+		ids           []string // items after loading
+	}{
+		{"get missing", []func(slice){get("9")}, nil, nil, []string{"1", "2"}},
+		{
+			"set and remove stored but not loaded",
+			[]func(slice){set("2"), remove("2")},
+			[]change{{"2", delta.Removed}},
+			[]change{{"2", delta.Removed}},
+			[]string{"1"},
+		},
+		{
+			"get missing, remove and set",
+			[]func(slice){get("9"), remove("9"), set("9")},
+			[]change{{"9", delta.Added}},
+			[]change{{"9", delta.Added}},
+			[]string{"1", "2", "9"},
+		},
+		{
+			"set, remove and set a new one",
+			[]func(slice){set("9"), remove("9"), set("9")},
+			[]change{{"9", delta.Added}},
+			[]change{{"9", delta.Added}},
+			[]string{"1", "2", "9"},
+		},
+		{
+			"get stored, remove and set",
+			[]func(slice){get("2"), remove("2"), set("2")},
+			[]change{{"2", delta.Modified}},
+			[]change{{"2", delta.Modified}},
+			[]string{"1", "2"},
+		},
+		{
+			"clear, remove and set",
+			[]func(slice){clearAll, remove("1"), set("1")},
+			[]change{{"1", delta.Added}},
+			[]change{{"1", delta.Added}},
+			[]string{"1"},
+		},
+		{"load and remove missing", []func(slice){getAll, remove("9")}, nil, nil, []string{"1", "2"}},
+		{
+			"remove missing before loading",
+			[]func(slice){remove("9")},
+			[]change{{"9", delta.Removed}},
+			nil,
+			[]string{"1", "2"},
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			s := newLazySlice([]*testEntity{{id: "1"}, {id: "2"}})
+			for _, step := range tt.steps {
+				step(s)
+			}
+
+			changes := func() []change {
+				var out []change
+				for c := range s.Changes().Items {
+					out = append(out, change{c.ID, c.Status})
+				}
+				return out
+			}
+			assert.Equal(t, tt.before, changes())
+
+			seq, err := s.GetAll()
+			require.NoError(t, err)
+			var ids []string
+			for e := range seq {
+				require.NotNil(t, e)
+				ids = append(ids, e.ID())
+			}
+			assert.ElementsMatch(t, tt.ids, ids)
+			assert.Equal(t, tt.after, changes())
+		})
 	}
 }

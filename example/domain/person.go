@@ -86,18 +86,13 @@ func (p *Person) SellCar(carID uuid.UUID) {
 }
 
 func (p *Person) DriveCar(carID uuid.UUID, kms int) error {
-	cars, err := p.cars.GetAll() // ensure cars are loaded
+	car, err := p.cars.Get(carID) // loads only this car, if not already loaded
 	if err != nil {
-		return err
+		return fmt.Errorf("getting car %s: %w", carID, err)
 	}
-	for car := range cars {
-		if car.ID() == carID {
-			car.drive(kms)
-			p.cars.Set(car)
-			return nil
-		}
-	}
-	return fmt.Errorf("car with ID %s not found", carID)
+	car.drive(kms)
+	p.cars.Set(car)
+	return nil
 }
 
 func (p *Person) Greet() string {
