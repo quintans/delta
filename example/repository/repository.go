@@ -42,9 +42,9 @@ func (r *Repository) GetByID(id uuid.UUID) (*domain.Person, error) {
 		fmt.Println("*** Lazy-loading photo")
 		return record.photo, nil
 	})
-	carLazy := delta.NewLazySlice(func(id uuid.UUID) ([]*domain.Car, error) {
-		// if id is uuid.Nil, load all cars for the owner
-		if id == uuid.Nil {
+	carLazy := delta.NewLazySlice(func(carID uuid.UUID) ([]*domain.Car, error) {
+		// if carID is uuid.Nil, load all cars for the owner
+		if carID == uuid.Nil {
 			fmt.Println("*** Lazy-loading cars")
 			var cars []*domain.Car
 			for carID, carRecord := range r.cars {
@@ -56,11 +56,11 @@ func (r *Repository) GetByID(id uuid.UUID) (*domain.Person, error) {
 			return cars, nil
 		}
 
-		carRecord, exists := r.cars[id]
+		carRecord, exists := r.cars[carID]
 		if !exists {
 			return []*domain.Car{}, nil
 		}
-		car := domain.HydrateCar(id, carRecord.make, carRecord.kms)
+		car := domain.HydrateCar(carID, carRecord.make, carRecord.kms)
 		return []*domain.Car{car}, nil
 	})
 	person := domain.HydratePerson(id, record.version, record.name, record.age, photoLazy, carLazy)
@@ -103,7 +103,7 @@ func (r *Repository) Create(p *domain.Person) error {
 func (r *Repository) Update(p *domain.Person) error {
 	// optimistic locking check
 	record, exists := r.people[p.ID()]
-	if !exists && record.version != p.Version() {
+	if !exists || record.version != p.Version() {
 		return fmt.Errorf("concurrency conflict")
 	}
 	record.version++
@@ -132,8 +132,9 @@ func (r *Repository) Update(p *domain.Person) error {
 			car := item.Value
 			switch item.Status {
 			case delta.Removed:
-				fmt.Println("*** car removed:", car.ID())
-				delete(r.cars, car.ID())
+				// item.Value is not set for removed items
+				fmt.Println("*** car removed:", item.ID)
+				delete(r.cars, item.ID)
 			case delta.Added, delta.Modified:
 				fmt.Printf("*** car added/modified: %s, added?: %t\n", car.ID(), item.Status == delta.Added)
 				if err := r.saveCar(p.ID(), car, item.Status == delta.Added); err != nil {

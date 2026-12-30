@@ -208,11 +208,11 @@ func (r *Repository) GetByID(id uuid.UUID) (*Person, error) {
         return record.photo, nil
     })
     
-    carsLazy := delta.NewLazySlice(func(id uuid.UUID) ([]*Car, error) {
-        if id == uuid.Nil {
+    carsLazy := delta.NewLazySlice(func(carID uuid.UUID) ([]*Car, error) {
+        if carID == uuid.Nil {
             return r.loadAllCarsForOwner(id)
         }
-        return r.loadCar(id)
+        return r.loadCar(carID)
     })
     
     return HydratePerson(id, record.version, record.name, record.age, photoLazy, carsLazy), nil
@@ -250,17 +250,211 @@ func (r *Repository) Update(person *Person) error {
 
 ### ✅ Recommended Patterns
 
-- **Aggregates**: Use lazy fields for expensive operations (photos, large collections)
-- **DTOs**: Resolve all lazy fields eagerly for data transfer
-- **Repository Create**: Eagerly instantiate all lazy fields with `New` and `NewSlice`
-- **Repository Update**: Use delta tracking for efficient persistence
-- **Repository Queries**: Return DTOs with resolved data
+#### Aggregates: use lazy fields for expensive operations (photos, large collections)
+
+Keep cheap columns as plain fields, and make only the expensive ones lazy.
+
+```go
+type Person struct {
+    id    uuid.UUID
+    name  string                              // cheap: plain field
+    age   int                                 // cheap: plain field
+    photo *delta.LazyScalar[[]byte]           // large blob: lazy
+    cars  *delta.LazySlice[*Car, uuid.UUID]   // collection: lazy
+}
+```
+
+#### DTOs: resolve all lazy fields eagerly for data transfer
+
+A DTO holds plain values only, so whoever receives it never triggers a load or handles a loading error.
+
+```go
+type PersonDTO struct {
+    ID    uuid.UUID
+    Name  string
+    Photo []byte   // not *delta.LazyScalar[[]byte]
+    Cars  []CarDTO // not *delta.LazySlice[*Car, uuid.UUID]
+}
+
+type CarDTO struct {
+    ID   uuid.UUID
+    Make string
+}
+```
+
+#### Repository Create: eagerly instantiate all lazy fields with `New` and `NewSlice`
+
+A new aggregate has nothing to load, so its constructor should not need a loader.
+
+```go
+func NewPerson(name string, age int, photo []byte, cars []*Car) *Person {
+    return &Person{
+        id:    uuid.New(),
+        name:  name,
+        age:   age,
+        photo: &delta.New(photo).LazyScalar,
+        cars:  &delta.NewSlice(cars).LazySlice,
+    }
+}
+```
+
+Values passed to `New` and `NewSlice` are not tracked as changes. `Create` must therefore save the full state, not the delta:
+
+```go
+func (r *Repository) Create(p *Person) error {
+    photo, err := p.Photo()
+    if err != nil {
+        return fmt.Errorf("getting photo: %w", err)
+    }
+    cars, err := p.Cars()
+    if err != nil {
+        return fmt.Errorf("getting cars: %w", err)
+    }
+    return r.insertPerson(p, photo, cars)
+}
+```
+
+#### Repository Update: use delta tracking for efficient persistence
+
+Write only what changed. Fields that were never modified are neither loaded nor saved.
+
+```go
+func (r *Repository) Update(p *Person) error {
+    changes := p.Delta()
+
+    if changes.Photo != nil {
+        if err := r.savePhoto(p.ID(), changes.Photo.Value); err != nil {
+            return err
+        }
+    }
+
+    if changes.Cars.Reset { // Clear or SetAll was called
+        if err := r.deleteAllCars(p.ID()); err != nil {
+            return err
+        }
+    }
+    for change := range changes.Cars.Items {
+        var err error
+        switch change.Status {
+        case delta.Added, delta.Modified:
+            err = r.upsertCar(p.ID(), change.Value)
+        case delta.Removed:
+            err = r.deleteCar(change.ID) // change.Value is not set for removed items
+        }
+        if err != nil {
+            return err
+        }
+    }
+    return nil
+}
+```
+
+> Prefer an upsert for `Added`: calling `Set` with an item that exists in storage but has not been loaded also reports `Added`.
+
+#### Repository Queries: return DTOs with resolved data
+
+For read-only use cases, fetch everything up front and skip the aggregate.
+
+```go
+func (r *Repository) FindPerson(id uuid.UUID) (*PersonDTO, error) {
+    row, err := r.queryPersonWithPhoto(id)
+    if err != nil {
+        return nil, err
+    }
+    cars, err := r.queryCars(id)
+    if err != nil {
+        return nil, err
+    }
+    return &PersonDTO{ID: id, Name: row.Name, Photo: row.Photo, Cars: cars}, nil
+}
+```
 
 ### ❌ Anti-patterns
 
-- Don't access lazy fields in tight loops without caching
-- Don't use lazy loading for small, frequently accessed data
-- Don't forget to handle errors from lazy loading operations
+#### Don't access lazy fields in tight loops without caching
+
+Each `Get(id)` for an item that is not yet loaded calls the loader, giving one query per iteration (N+1).
+
+```go
+// ❌ One query per car
+for _, id := range carIDs {
+    car, err := cars.Get(id)
+    if err != nil {
+        return err
+    }
+    process(car)
+}
+```
+
+```go
+// ✅ One query: GetAll caches the items, so later Get calls are served from memory
+if _, err := cars.GetAll(); err != nil {
+    return err
+}
+for _, id := range carIDs {
+    car, err := cars.Get(id)
+    if err != nil {
+        return err
+    }
+    process(car)
+}
+```
+
+If you need only a few items from a very large collection, individual `Get` calls may still be cheaper.
+
+#### Don't use lazy loading for small, frequently accessed data
+
+It adds an extra query and an error path to data that could have come with the main row.
+
+```go
+// ❌ A separate load for a short string that is almost always needed
+type Person struct {
+    id   uuid.UUID
+    name *delta.LazyScalar[string]
+}
+```
+
+```go
+// ✅ Plain field, loaded with the aggregate
+type Person struct {
+    id   uuid.UUID
+    name string
+}
+```
+
+To track changes on a small value without lazy loading, use `*delta.Scalar[T]`, created with `delta.New`. Its `Get` returns no error.
+
+#### Don't forget to handle errors from lazy loading operations
+
+The first access can fail like any other I/O. On failure, `Get` returns the zero value, which is easy to mistake for real data.
+
+```go
+// ❌ A database failure looks like "this person has no photo"
+data, _ := photo.Get()
+render(data)
+```
+
+```go
+// ✅ Propagate the error
+data, err := photo.Get()
+if err != nil {
+    return fmt.Errorf("loading photo: %w", err)
+}
+render(data)
+```
+
+For slices, distinguish a missing item from a failed load:
+
+```go
+car, err := cars.Get(carID)
+if errors.Is(err, delta.ErrNotFound) {
+    return fmt.Errorf("car %s does not belong to this person", carID)
+}
+if err != nil {
+    return fmt.Errorf("loading car: %w", err)
+}
+process(car)
+```
 
 ## Change Tracking States
 
